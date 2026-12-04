@@ -50,7 +50,7 @@ All legs get the same exposure: 8 attempts x 40 seconds, and the bug leg does no
 | Leg | Runtime | Helper | Passes when |
 | --- | --- | --- | --- |
 | `bug` | CoreCLR | as shipped | at least 1 attempt crashes with the signature |
-| `control-mono` | Mono (`UseMonoRuntime=true`) | as shipped | 0 crashes, 8 of 8 print `REPRO-DONE` |
+| `control-mono` | Mono (net10.0-ios; .NET 11 cannot build Mono for iOS) | as shipped | 0 crashes, 8 of 8 print `REPRO-DONE` |
 | `keepalive` | CoreCLR | `GC.KeepAlive(color1/color2)` after `GetRGBA` | 0 crashes, 8 of 8 clean; shows the missing KeepAlive is the cause |
 | `fix` | CoreCLR | render once, `GetRGBA` once, byte scan | 0 crashes, 8 of 8 clean |
 

@@ -29,24 +29,32 @@ jobs:
             runtime: coreclr
             mode: shipped
             build_args: -p:UseMonoRuntime=false
+            tfm: net11.0-ios
+            dotnet: 11
             attempts: 8
           - leg: control-mono
             expectation: clean
             runtime: mono
             mode: shipped
-            build_args: -p:UseMonoRuntime=true
+            build_args: -p:UseMonoRuntime=true -p:ReproTargetFramework=net10.0-ios -p:ValidateXcodeVersion=false
+            tfm: net10.0-ios
+            dotnet: 10
             attempts: 8
           - leg: keepalive
             expectation: clean
             runtime: coreclr
             mode: keepalive
             build_args: -p:UseMonoRuntime=false
+            tfm: net11.0-ios
+            dotnet: 11
             attempts: 8
           - leg: fix
             expectation: clean
             runtime: coreclr
             mode: fixed
             build_args: -p:UseMonoRuntime=false
+            tfm: net11.0-ios
+            dotnet: 11
             attempts: 8
     steps:
       - name: Checkout code
@@ -58,14 +66,34 @@ jobs:
           xcode-version: '27.2'
 
       - name: Setup .NET SDK from global.json
+        if: matrix.dotnet == '11'
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
 
+      # The control leg needs Mono, which .NET 11 can no longer build for iOS. It uses the
+      # .NET 10 SDK, so the repo's global.json (11.0.100) is removed for that job.
+      - name: Setup .NET 10 SDK
+        if: matrix.dotnet == '10'
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Remove global.json for the .NET 10 leg
+        if: matrix.dotnet == '10'
+        run: rm global.json
+
       # Pinned workload set 11.0.100.1 gives Microsoft.iOS 27.2.11039.
-      - name: Install the iOS workload
+      - name: Install the .NET 11 iOS workload
+        if: matrix.dotnet == '11'
         run: |
           dotnet workload install ios --version 11.0.100.1
+          dotnet --info
+
+      - name: Install the .NET 10 iOS workload
+        if: matrix.dotnet == '10'
+        run: |
+          dotnet workload install ios
           dotnet --info
 
       - name: Build the app
@@ -86,7 +114,7 @@ jobs:
 
       - name: Run the app and assert the leg
         env:
-          APP: bin/Release/net11.0-ios/iossimulator-arm64/ColorAssertRepro.app
+          APP: bin/Release/${{ matrix.tfm }}/iossimulator-arm64/ColorAssertRepro.app
         run: scripts/run-leg.sh "${{ matrix.leg }}" "${{ matrix.expectation }}" "${{ matrix.runtime }}" "${{ matrix.mode }}" "${{ matrix.attempts }}" 40
 
       - name: Delete the simulator

@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net11.0-ios</TargetFramework>
+    <TargetFramework Condition="'$(ReproTargetFramework)' == ''">net11.0-ios</TargetFramework>
+    <TargetFramework Condition="'$(ReproTargetFramework)' != ''">$(ReproTargetFramework)</TargetFramework>
     <OutputType>Exe</OutputType>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -9,7 +10,7 @@
     <ApplicationId>com.example.colorassertrepro</ApplicationId>
     <!-- The app never calls UIApplication.Main, so it needs no scene manifest (MT7199). -->
     <ValidateSceneManifest>false</ValidateSceneManifest>
-    <!-- CoreCLR is the .NET 11 default; the control leg passes -p:UseMonoRuntime=true. -->
+    <!-- CoreCLR is the .NET 11 default. .NET 11 no longer builds iOS apps on Mono (NETSDK1242), so the control leg builds net10.0-ios, which uses Mono. -->
     <UseMonoRuntime Condition="'$(UseMonoRuntime)' == ''">false</UseMonoRuntime>
   </PropertyGroup>
 </Project>
