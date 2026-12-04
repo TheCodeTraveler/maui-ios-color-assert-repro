@@ -1,9 +1,9 @@
 # maui-ios-color-assert-repro
 
-dotnet/maui's iOS device-test helper `AssertDoesNotContainColor` creates a `UIColor` for every pixel on a thread-pool thread. On .NET 11 CoreCLR that intermittently crashes with `SIGSEGV` in `CGColor.Retain`. Mono hid it, as it scans stacks conservatively and keeps the temporary alive. This is MAUI test infrastructure (`src/TestUtils/src/DeviceTests`), not shipped product code.
+dotnet/maui's iOS device-test helper `AssertDoesNotContainColor` creates a `UIColor` for every pixel on a thread-pool thread. On .NET 11 CoreCLR that intermittently crashes with `SIGSEGV` in `CGColor.Retain`. The Mono control did not crash, plausibly because Mono's conservative stack scanning keeps the temporary alive. This is MAUI test infrastructure (`src/TestUtils/src/DeviceTests`), not shipped product code.
 
 Upstream issue: (to be filed)
-CI: (run link added after the first run)
+CI: https://github.com/TheCodeTraveler/maui-ios-color-assert-repro/actions (run link added after the final run)
 
 ## Repro
 
@@ -26,9 +26,22 @@ The race is probabilistic. Every CI leg runs 8 attempts of 40 seconds.
 
 | | Observed (bug leg) | Expected |
 | --- | --- | --- |
-| Result | `Fatal error. Got a SIGSEGV`, stack `CGColor.Retain` <- `CGColor..ctor` <- `GetINativeObject` <- `UIColor.get_CGColor` <- `GetRGBA` <- `ColorComparison.ARGBEquivalent` <- `AssertDoesNotContainColor` (thread pool) | the scan finishes and prints `REPRO-DONE` |
+| Result | `Fatal error. Got a SIGSEGV`, stack `CGColor.Retain` <- `CGColor..ctor` <- `GetINativeObject` <- `UIColor.get_CGColor` <- `GetRGBA` <- `ColorComparison.ARGBEquivalent` <- `AssertDoesNotContainColor` (thread pool). In CI run 47407186362 the bug leg crashed in 8 of 8 attempts, in the first call, 0.6 to 1.5 s after `REPRO-START` | the scan finishes and prints `REPRO-DONE` |
 
-The stack above was seen in CommunityToolkit.Maui's CI, not in this repo. The first CI run of this repo replaces it (the job summary prints each crash stack).
+Stack from this repo's CI (`bug` leg, attempt 1, `results/bug/console-1.txt`):
+
+```
+Got a SIGSEGV while executing native code.
+   at CoreGraphics.CGColor.Retain()
+   at CoreGraphics.CGColor..ctor(ObjCRuntime.NativeHandle, Boolean)
+   at ObjCRuntime.Runtime.GetINativeObject[...]
+   at UIKit.UIColor.get_CGColor()
+   at UIKit.UIColor.GetRGBA(...)
+   at Microsoft.Maui.DeviceTests.ColorComparison.ARGBEquivalent(UIKit.UIColor, UIKit.UIColor, Double?)
+   at Microsoft.Maui.DeviceTests.AssertionExtensions+<>c__DisplayClass5_0.<AssertDoesNotContainColor>b__0()
+   at System.Threading.Tasks.Task`1[...].InnerInvoke()
+   at System.Threading.ThreadPoolWorkQueue.Dispatch()
+```
 
 ## Versions
 
@@ -50,11 +63,15 @@ All legs get the same exposure: 8 attempts x 40 seconds, and the bug leg does no
 | Leg | Runtime | Helper | Passes when |
 | --- | --- | --- | --- |
 | `bug` | CoreCLR | as shipped | at least 1 attempt crashes with the signature |
-| `control-mono` | Mono (net10.0-ios; .NET 11 cannot build Mono for iOS) | as shipped | 0 crashes, 8 of 8 print `REPRO-DONE` |
+| `control-mono` | Mono (net10.0-ios, Microsoft.iOS 26.0.11017, Mono .NET 10.0.15, same SDK 11.0.100; .NET 11 cannot build Mono for iOS) | as shipped | 0 crashes, 8 of 8 print `REPRO-DONE` |
 | `keepalive` | CoreCLR | `GC.KeepAlive(color1/color2)` after `GetRGBA` | 0 crashes, 8 of 8 clean; shows the missing KeepAlive is the cause |
 | `fix` | CoreCLR | render once, `GetRGBA` once, byte scan | 0 crashes, 8 of 8 clean |
 
 The crash signature is read from the CoreCLR fatal-error block in the console: `Got a SIGSEGV`, then `at UIKit.UIColor.get_CGColor()` and `AssertDoesNotContainColor` in the stack that follows. The summary also records whether `CoreGraphics.CGColor.Retain()` is the top frame. `.ips` crash reports are artifacts only.
+
+The Mono control differs from the bug leg in target framework, iOS bindings and BCL, so `keepalive` is the tight control: the same code and runtime plus `GC.KeepAlive`.
+
+Cost per scan of the 200x100 image: about 4 to 9 s with the shipped helper, 7 to 12 ms with the fix.
 
 The workflow is green only when `bug` crashes and the other three legs are clean. Each job summary lists per attempt the REPRO-CALL count (the exposure), the result and seconds to each crash, plus the first call's time: the shipped helper re-renders the whole image per pixel (about 20,000 renders per call), the fix does not.
 

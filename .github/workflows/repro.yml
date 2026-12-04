@@ -14,12 +14,16 @@ env:
 
 # Green only when the bug leg shows the crash AND every other leg is clean. All legs get the same
 # attempts x seconds, so a clean control carries the same exposure as the bug leg.
+concurrency:
+  group: repro-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   leg:
     name: ${{ matrix.leg }}
     # The GitHub-hosted image with Xcode 27.x and the iOS 27 simulator runtimes.
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -30,7 +34,6 @@ jobs:
             mode: shipped
             build_args: -p:UseMonoRuntime=false
             tfm: net11.0-ios
-            dotnet: 11
             attempts: 8
           - leg: control-mono
             expectation: clean
@@ -38,7 +41,6 @@ jobs:
             mode: shipped
             build_args: -p:UseMonoRuntime=true -p:ReproTargetFramework=net10.0-ios -p:ValidateXcodeVersion=false
             tfm: net10.0-ios
-            dotnet: 10
             attempts: 8
           - leg: keepalive
             expectation: clean
@@ -46,7 +48,6 @@ jobs:
             mode: keepalive
             build_args: -p:UseMonoRuntime=false
             tfm: net11.0-ios
-            dotnet: 11
             attempts: 8
           - leg: fix
             expectation: clean
@@ -54,7 +55,6 @@ jobs:
             mode: fixed
             build_args: -p:UseMonoRuntime=false
             tfm: net11.0-ios
-            dotnet: 11
             attempts: 8
     steps:
       - name: Checkout code
@@ -66,34 +66,16 @@ jobs:
           xcode-version: '27.2'
 
       - name: Setup .NET SDK from global.json
-        if: matrix.dotnet == '11'
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
 
-      # The control leg needs Mono, which .NET 11 can no longer build for iOS. It uses the
-      # .NET 10 SDK, so the repo's global.json (11.0.100) is removed for that job.
-      - name: Setup .NET 10 SDK
-        if: matrix.dotnet == '10'
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: 10.0.x
-
-      - name: Remove global.json for the .NET 10 leg
-        if: matrix.dotnet == '10'
-        run: rm global.json
-
-      # Pinned workload set 11.0.100.1 gives Microsoft.iOS 27.2.11039.
-      - name: Install the .NET 11 iOS workload
-        if: matrix.dotnet == '11'
+      # Pinned workload set 11.0.100.1 gives Microsoft.iOS 27.2.11039 for net11.0-ios. The Mono
+      # control leg builds net10.0-ios with the same SDK, which resolves Microsoft.iOS 26.0.x
+      # from the same workload set.
+      - name: Install the iOS workload
         run: |
           dotnet workload install ios --version 11.0.100.1
-          dotnet --info
-
-      - name: Install the .NET 10 iOS workload
-        if: matrix.dotnet == '10'
-        run: |
-          dotnet workload install ios
           dotnet --info
 
       - name: Build the app

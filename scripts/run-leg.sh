@@ -13,6 +13,9 @@ out="results/$leg"
 mkdir -p "$out"
 bundle_id=com.example.colorassertrepro
 stack_lines=80
+# The guard covers simulator launch latency (up to ~2 min on a loaded runner) plus the app's own loop.
+hang_guard_extra=300
+attempt_pids=""
 
 xcrun simctl install "$UDID" "$APP" || { echo "::error::install failed"; exit 1; }
 
@@ -23,9 +26,17 @@ for attempt in $(seq 1 "$attempts"); do
   marker=$(date +%s)
   # macOS has no timeout command; perl's alarm survives exec. SIMCTL_CHILD_ passes the variable to the app.
   SIMCTL_CHILD_REPRO_MODE=$mode SIMCTL_CHILD_REPRO_SECONDS=$seconds \
-    perl -e 'alarm shift; exec @ARGV' $((seconds + 90)) \
+    perl -e 'alarm shift; exec @ARGV' $((seconds + hang_guard_extra)) \
     xcrun simctl launch --console-pty --terminate-running-process "$UDID" "$bundle_id" > "$console" 2>&1
+  simctl_rc=$?
   elapsed=$(( $(date +%s) - marker ))
+  # perl's alarm kills the child with SIGALRM, which the shell reports as 128+14.
+  hang_guard_fired=false
+  [ "$simctl_rc" -eq 142 ] && hang_guard_fired=true
+  pid=$(sed -n 's/.*ColorAssertRepro\[\([0-9]*\):.*/\1/p' "$console" | head -1)
+  [ -n "$pid" ] && attempt_pids="$attempt_pids $pid"
+  start_line_time=$(grep -m1 "REPRO-START" "$console" | cut -d' ' -f1-2)
+  echo "attempt $attempt: simctl exit $simctl_rc, $elapsed s total, pid ${pid:-none}, REPRO-START at ${start_line_time:-none}, hang guard fired: $hang_guard_fired"
 
   start_ok=false done_ok=false
   grep -q "REPRO-START mode=$mode runtime=$runtime " "$console" && start_ok=true
@@ -45,18 +56,6 @@ for attempt in $(seq 1 "$attempts"); do
   crashed=$segv
   grep -Eq "EXC_BAD_ACCESS|Fatal error|SIGSEGV|Native Crash Reporting" "$console" && crashed=true
 
-  if $crashed; then
-    # ReportCrash writes the .ips a few seconds after the process dies; artifacts only, never used to classify.
-    for _ in $(seq 1 15); do
-      found=$(for ips in "$HOME"/Library/Logs/DiagnosticReports/ColorAssertRepro*.ips; do
-        [ -e "$ips" ] && [ "$(stat -f %m "$ips")" -ge "$marker" ] && echo "$ips"
-      done)
-      [ -n "$found" ] && break
-      sleep 1
-    done
-    for ips in $found; do cp "$ips" "$out/attempt-$attempt-$(basename "$ips")"; done
-  fi
-
   if ! $start_ok; then
     result="no-start (marker REPRO-START mode=$mode runtime=$runtime missing)"; other_attempts=$((other_attempts + 1))
   elif $signature; then
@@ -66,11 +65,22 @@ for attempt in $(seq 1 "$attempts"); do
     result="crash without the signature after $calls calls, $elapsed s"; other_crashes=$((other_crashes + 1))
   elif $done_ok; then
     result="clean after $calls calls: $(grep 'REPRO-DONE' "$console" | tr -d '\r')"; clean_attempts=$((clean_attempts + 1))
+  elif $hang_guard_fired; then
+    result="hang guard fired after ${elapsed} s (calls=$calls, no crash, no REPRO-DONE)"; other_attempts=$((other_attempts + 1))
   else
-    result="other, no crash and no REPRO-DONE (calls=$calls, $elapsed s)"; other_attempts=$((other_attempts + 1))
+    result="other, no crash and no REPRO-DONE (calls=$calls, $elapsed s, simctl exit $simctl_rc)"; other_attempts=$((other_attempts + 1))
   fi
   echo "attempt $attempt: $result"
   details="$details| $attempt | $calls | $result |"$'\n'
+done
+
+# ReportCrash writes each .ips well after the process dies, so collect once at the end and name the
+# files by the pid inside, matched against the pids the attempts printed. Artifacts only, never used to classify.
+sleep 30
+for ips in "$HOME"/Library/Logs/DiagnosticReports/ColorAssertRepro*.ips; do
+  [ -e "$ips" ] || continue
+  ips_pid=$(grep -o '"pid":[0-9]*' "$ips" | head -1 | cut -d: -f2)
+  case " $attempt_pids " in *" $ips_pid "*) cp "$ips" "$out/pid-$ips_pid-$(basename "$ips")" ;; esac
 done
 
 crashes=$((signature_crashes + other_crashes))
