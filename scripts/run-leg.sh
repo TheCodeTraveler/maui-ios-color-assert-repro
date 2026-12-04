@@ -1,65 +1,91 @@
 #!/usr/bin/env bash
-# Usage: run-leg.sh <leg> <expectation: bug|clean> <runtime: coreclr|mono> <mode> <max-attempts> <seconds-per-attempt>
+# Usage: run-leg.sh <leg> <expectation: bug|clean> <runtime: coreclr|mono> <mode> <attempts> <seconds-per-attempt>
 # Needs UDID (booted simulator) and APP (path to the .app). Writes results/<leg>/ and results/<leg>.json.
+# Every leg runs all attempts (the bug leg does not stop at its first crash), so exposure is equal.
 # Exit 0 only when the leg's expectation holds:
-#   bug   - at least one attempt crashed with the CGColor signature (a probabilistic race, so it retries)
-#   clean - every attempt printed REPRO-DONE, none crashed
+#   bug   - at least one attempt crashed with the signature below
+#   clean - every attempt printed REPRO-DONE and none crashed
+# Signature, read from the CoreCLR fatal-error block in the console: "Got a SIGSEGV", then in the stack
+# that follows "at UIKit.UIColor.get_CGColor()" and "AssertDoesNotContainColor".
 set -u
-leg=$1 expectation=$2 runtime=$3 mode=$4 max_attempts=$5 seconds=$6
+leg=$1 expectation=$2 runtime=$3 mode=$4 attempts=$5 seconds=$6
 out="results/$leg"
 mkdir -p "$out"
 bundle_id=com.example.colorassertrepro
+stack_lines=80
 
 xcrun simctl install "$UDID" "$APP" || { echo "::error::install failed"; exit 1; }
 
-signature_attempts=0 clean_attempts=0 other_attempts=0 attempts=0
-details=""
-for attempt in $(seq 1 "$max_attempts"); do
-  attempts=$attempt
+signature_crashes=0 other_crashes=0 clean_attempts=0 other_attempts=0 total_calls=0 first_call_ms=""
+details="" first_stack=""
+for attempt in $(seq 1 "$attempts"); do
   console="$out/console-$attempt.txt"
   marker=$(date +%s)
   # macOS has no timeout command; perl's alarm survives exec. SIMCTL_CHILD_ passes the variable to the app.
   SIMCTL_CHILD_REPRO_MODE=$mode SIMCTL_CHILD_REPRO_SECONDS=$seconds \
     perl -e 'alarm shift; exec @ARGV' $((seconds + 90)) \
     xcrun simctl launch --console-pty --terminate-running-process "$UDID" "$bundle_id" > "$console" 2>&1
-  sleep 3
-  for ips in "$HOME"/Library/Logs/DiagnosticReports/ColorAssertRepro*.ips; do
-    [ -e "$ips" ] && [ "$(stat -f %m "$ips")" -ge "$marker" ] && cp "$ips" "$out/attempt-$attempt-$(basename "$ips")"
-  done
+  elapsed=$(( $(date +%s) - marker ))
 
   start_ok=false done_ok=false
   grep -q "REPRO-START mode=$mode runtime=$runtime " "$console" && start_ok=true
   grep -q "REPRO-DONE " "$console" && done_ok=true
   calls=$(grep -c "REPRO-CALL" "$console")
-  crash_text=$(cat "$console" "$out"/attempt-"$attempt"-*.ips 2>/dev/null)
-  crashed=false signature=false
-  echo "$crash_text" | grep -Eq "SIGSEGV|EXC_BAD_ACCESS" && crashed=true
-  echo "$crash_text" | grep -Eq "CGColor" && signature=true
+  total_calls=$((total_calls + calls))
+  [ -z "$first_call_ms" ] && first_call_ms=$(grep -m1 "REPRO-CALL" "$console" | sed -n 's/.*ms=\([0-9]*\).*/\1/p')
+
+  stack="$out/stack-$attempt.txt"
+  awk '/Got a SIGSEGV/{f=1} f{print; n++} n>='"$stack_lines"'{exit}' "$console" > "$stack"
+  segv=false signature=false retain_on_top=false
+  [ -s "$stack" ] && segv=true
+  if $segv && grep -q "at UIKit.UIColor.get_CGColor()" "$stack" && grep -q "AssertDoesNotContainColor" "$stack"; then
+    signature=true
+    grep -m1 -E '^\s+at ' "$stack" | grep -q "at CoreGraphics.CGColor.Retain()" && retain_on_top=true
+  fi
+  crashed=$segv
+  grep -Eq "EXC_BAD_ACCESS|Fatal error|SIGSEGV|Native Crash Reporting" "$console" && crashed=true
+
+  if $crashed; then
+    # ReportCrash writes the .ips a few seconds after the process dies; artifacts only, never used to classify.
+    for _ in $(seq 1 15); do
+      found=$(for ips in "$HOME"/Library/Logs/DiagnosticReports/ColorAssertRepro*.ips; do
+        [ -e "$ips" ] && [ "$(stat -f %m "$ips")" -ge "$marker" ] && echo "$ips"
+      done)
+      [ -n "$found" ] && break
+      sleep 1
+    done
+    for ips in $found; do cp "$ips" "$out/attempt-$attempt-$(basename "$ips")"; done
+  fi
 
   if ! $start_ok; then
     result="no-start (marker REPRO-START mode=$mode runtime=$runtime missing)"; other_attempts=$((other_attempts + 1))
-  elif $crashed && $signature && ! $done_ok; then
-    result="crash with CGColor signature after $calls calls"; signature_attempts=$((signature_attempts + 1))
-  elif $done_ok && ! $crashed; then
-    result="clean: $(grep 'REPRO-DONE' "$console" | tr -d '\r')"; clean_attempts=$((clean_attempts + 1))
+  elif $signature; then
+    result="signature crash after $calls calls, $elapsed s (CGColor.Retain on top: $retain_on_top)"; signature_crashes=$((signature_crashes + 1))
+    [ -z "$first_stack" ] && first_stack=$(cat "$stack")
+  elif $crashed; then
+    result="crash without the signature after $calls calls, $elapsed s"; other_crashes=$((other_crashes + 1))
+  elif $done_ok; then
+    result="clean after $calls calls: $(grep 'REPRO-DONE' "$console" | tr -d '\r')"; clean_attempts=$((clean_attempts + 1))
   else
-    result="other (done=$done_ok crashed=$crashed signature=$signature calls=$calls)"; other_attempts=$((other_attempts + 1))
+    result="other, no crash and no REPRO-DONE (calls=$calls, $elapsed s)"; other_attempts=$((other_attempts + 1))
   fi
   echo "attempt $attempt: $result"
-  details="$details| $attempt | $result |"$'\n'
-
-  if [ "$expectation" = bug ] && [ "$signature_attempts" -ge 1 ]; then break; fi
-  if [ "$expectation" = clean ] && [ "$clean_attempts" -ne "$attempt" ]; then break; fi
+  details="$details| $attempt | $calls | $result |"$'\n'
 done
 
+crashes=$((signature_crashes + other_crashes))
 if [ "$expectation" = bug ]; then
-  [ "$signature_attempts" -ge 1 ] && ok=true || ok=false
-  expected="at least one crash: SIGSEGV with CGColor in the stack"
-  observed="$signature_attempts crashing attempt(s) of $attempts, $clean_attempts clean, $other_attempts other"
+  [ "$signature_crashes" -ge 1 ] && ok=true || ok=false
+  expected="at least 1 signature crash in $attempts attempts"
 else
-  [ "$clean_attempts" -eq "$max_attempts" ] && ok=true || ok=false
-  expected="$max_attempts of $max_attempts attempts print REPRO-DONE, no crash"
-  observed="$clean_attempts clean of $attempts attempt(s), $signature_attempts crashing, $other_attempts other"
+  [ "$crashes" -eq 0 ] && [ "$clean_attempts" -eq "$attempts" ] && ok=true || ok=false
+  expected="0 crashes, $attempts of $attempts attempts print REPRO-DONE"
+fi
+observed="$attempts attempts: $signature_crashes signature crash(es), $other_crashes other crash(es), $clean_attempts clean, $other_attempts other; $total_calls REPRO-CALLs (first call ${first_call_ms:-n/a} ms)"
+if [ "$expectation" = bug ]; then
+  $ok && verdict="Verdict: crash reproduced ($signature_crashes of $attempts attempts)" || verdict="Verdict: no signature crash in $attempts attempts (raise attempts or seconds)"
+else
+  $ok && verdict="Verdict: clean (0 crashes in $attempts attempts, $total_calls REPRO-CALLs)" || verdict="Verdict: NOT clean ($crashes crash(es), $other_attempts other)"
 fi
 
 cat > "results/$leg.json" <<J
@@ -72,9 +98,20 @@ J
   echo "| --- | --- | --- |"
   echo "| $expected | $observed | $($ok && echo PASS || echo FAIL) |"
   echo
-  echo "| Attempt | Result |"
-  echo "| --- | --- |"
+  echo "| Attempt | REPRO-CALLs | Result |"
+  echo "| --- | --- | --- |"
   printf '%s' "$details"
+  if [ -n "$first_stack" ]; then
+    echo
+    echo "First crash stack:"
+    echo '```'
+    echo "$first_stack"
+    echo '```'
+  fi
+  echo
+  echo "$verdict"
+  echo
+  echo "The workflow is green only when \`bug\` crashes and the three other legs are clean."
 } | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
 $ok

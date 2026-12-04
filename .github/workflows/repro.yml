@@ -12,13 +12,14 @@ env:
   DOTNET_NOLOGO: true
   DOTNET_CLI_TELEMETRY_OPTOUT: true
 
-# The workflow is green only when the bug leg shows the crash AND every other leg is clean.
+# Green only when the bug leg shows the crash AND every other leg is clean. All legs get the same
+# attempts x seconds, so a clean control carries the same exposure as the bug leg.
 jobs:
   leg:
     name: ${{ matrix.leg }}
     # The GitHub-hosted image with Xcode 27.x and the iOS 27 simulator runtimes.
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -34,27 +35,30 @@ jobs:
             runtime: mono
             mode: shipped
             build_args: -p:UseMonoRuntime=true
-            attempts: 3
+            attempts: 8
           - leg: keepalive
             expectation: clean
             runtime: coreclr
             mode: keepalive
             build_args: -p:UseMonoRuntime=false
-            attempts: 3
+            attempts: 8
           - leg: fix
             expectation: clean
             runtime: coreclr
             mode: fixed
             build_args: -p:UseMonoRuntime=false
-            attempts: 3
+            attempts: 8
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
+      - name: Setup Xcode 27.2
+        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
           xcode-version: '27.2'
 
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      - name: Setup .NET SDK from global.json
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
 
@@ -89,7 +93,8 @@ jobs:
         if: always()
         run: xcrun simctl delete "$UDID" || true
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - name: Upload results and logs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: repro-${{ matrix.leg }}

@@ -1,7 +1,11 @@
 // Copied from dotnet/maui src/TestUtils/src/DeviceTests/AssertionExtensions.iOS.cs (identical on main 90d22f82
 // and tag 11.0.10, 5e4acac2), MIT License, Copyright (c) .NET Foundation and Contributors.
-// Changes: XunitException replaced by InvalidOperationException, MAUI-only members removed,
-// and the "Fixed" variants at the bottom added for the fix leg.
+// Changes: XunitException replaced by InvalidOperationException (CreateColorError dropped);
+// the withinRectModifier and logger parameters of AssertDoesNotContainColor dropped; Graphics.RectF
+// replaced by System.Drawing.RectangleF; other MAUI-only members removed; CreateSolidImage added to
+// render the test image. AssertDoesNotContainColorKeepingColorsAlive (keepalive leg, calls
+// ColorComparison.ARGBEquivalentKeepingColorsAlive) and AssertDoesNotContainColorFixed (fix leg)
+// are not in MAUI.
 using System.Drawing;
 using CoreGraphics;
 using UIKit;
@@ -96,8 +100,28 @@ public static class AssertionExtensions
 		});
 	}
 
-	// The fix: render once, read the color once on the calling thread, scan bytes on the pool.
-	// Same shape and tolerance as the helper's AssertContainsColor, which MAUI already fixed this way.
+	public static Task<UIImage> AssertDoesNotContainColorKeepingColorsAlive(this UIImage bitmap, UIColor unexpectedColor)
+	{
+		return Task.Run(() =>
+		{
+			var imageRect = new RectangleF(0, 0, (float)bitmap.Size.Width.Value, (float)bitmap.Size.Height.Value);
+
+			for (int x = (int)imageRect.X; x < (int)imageRect.Width; x++)
+			{
+				for (int y = (int)imageRect.Y; y < (int)imageRect.Height; y++)
+				{
+					if (ColorComparison.ARGBEquivalentKeepingColorsAlive(bitmap.ColorAtPoint(x, y), unexpectedColor))
+					{
+						throw new InvalidOperationException($"Color {unexpectedColor} was found at point {x}, {y}.");
+					}
+				}
+			}
+
+			return bitmap;
+		});
+	}
+
+	// Mirrors AssertContainsColor after dotnet/maui#36121 (3d806bedcd fixed both helpers; c2f039f588 kept only that one).
 	public static Task<UIImage> AssertDoesNotContainColorFixed(this UIImage bitmap, UIColor unexpectedColor)
 	{
 		var pixelData = GetPixelData(bitmap, out _, out _, out var bytesPerRow);

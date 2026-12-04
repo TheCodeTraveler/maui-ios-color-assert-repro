@@ -1,6 +1,6 @@
 # maui-ios-color-assert-repro
 
-dotnet/maui's iOS device-test helper `AssertDoesNotContainColor` creates a `UIColor` for every pixel on a thread-pool thread. On .NET 11 CoreCLR that intermittently crashes with `SIGSEGV` in `CGColor.Retain`. Mono hid it. This is MAUI test infrastructure (`src/TestUtils/src/DeviceTests`), not shipped product code.
+dotnet/maui's iOS device-test helper `AssertDoesNotContainColor` creates a `UIColor` for every pixel on a thread-pool thread. On .NET 11 CoreCLR that intermittently crashes with `SIGSEGV` in `CGColor.Retain`. Mono hid it, as it scans stacks conservatively and keeps the temporary alive. This is MAUI test infrastructure (`src/TestUtils/src/DeviceTests`), not shipped product code.
 
 Upstream issue: (to be filed)
 CI: (run link added after the first run)
@@ -11,33 +11,52 @@ Needs macOS, Xcode 27.2 and the .NET 11.0.100 SDK with `dotnet workload install 
 
 ```sh
 dotnet build ColorAssertRepro.csproj -c Release
-xcrun simctl boot <simulator>   # any booted iOS 27 simulator
+xcrun simctl boot <udid of an iOS 27 simulator>
 xcrun simctl install booted bin/Release/net11.0-ios/iossimulator-arm64/ColorAssertRepro.app
 SIMCTL_CHILD_REPRO_MODE=shipped xcrun simctl launch --console-pty booted com.example.colorassertrepro
 ```
 
-The race is probabilistic: rerun until it crashes (CI retries up to 8 times).
+The mirror of CI (all attempts of one leg, with the verdict):
+
+```sh
+UDID=<udid> APP=bin/Release/net11.0-ios/iossimulator-arm64/ColorAssertRepro.app scripts/run-leg.sh bug bug coreclr shipped 8 40
+```
+
+The race is probabilistic. Every CI leg runs 8 attempts of 40 seconds.
 
 | | Observed (bug leg) | Expected |
 | --- | --- | --- |
 | Result | `Fatal error. Got a SIGSEGV`, stack `CGColor.Retain` <- `CGColor..ctor` <- `GetINativeObject` <- `UIColor.get_CGColor` <- `GetRGBA` <- `ColorComparison.ARGBEquivalent` <- `AssertDoesNotContainColor` (thread pool) | the scan finishes and prints `REPRO-DONE` |
 
+The stack above was seen in CommunityToolkit.Maui's CI, not in this repo. The first CI run of this repo replaces it (the job summary prints each crash stack).
+
 ## Versions
 
-.NET SDK 11.0.100, workload set 11.0.100.1 (Microsoft.iOS 27.2.11039), Xcode 27.2, iOS simulator arm64. The helper is copied verbatim (MIT, notices kept) from dotnet/maui `main` 90d22f82, identical on tag `11.0.10` (5e4acac2): `src/TestUtils/src/DeviceTests/AssertionExtensions.iOS.cs` and `ColorComparison.iOS.cs`. The app needs no MAUI package.
+.NET SDK 11.0.100, workload set 11.0.100.1 (Microsoft.iOS 27.2.11039), Xcode 27.2, iOS simulator arm64. The helper is copied from dotnet/maui `main` 90d22f82, identical on tag `11.0.10` (5e4acac2): `src/TestUtils/src/DeviceTests/AssertionExtensions.iOS.cs` and `ColorComparison.iOS.cs` (MIT, notices kept). The app needs no MAUI package.
+
+Changes to the copy (also listed in the file headers):
+
+- `AssertDoesNotContainColor`: the `withinRectModifier` and `logger` parameters are dropped, `Graphics.RectF` becomes `System.Drawing.RectangleF`, and `XunitException` (via `CreateColorError`) becomes `InvalidOperationException`. The per-pixel loop is unchanged.
+- Other MAUI-only members of `AssertionExtensions` are removed; `CreateSolidImage` is added to render the test image.
+- `ColorComparison.ARGBEquivalent` is MAUI's body unchanged.
+- Added, not in MAUI: `ARGBEquivalentKeepingColorsAlive` and `AssertDoesNotContainColorKeepingColorsAlive` (keepalive leg), and `AssertDoesNotContainColorFixed` (fix leg). Each leg calls its own copy, so the bug leg runs the shipped code.
 
 ## Legs
 
 The app renders a 200x100 white image (MAUI's `LargeImagesResizeCorrectly` size), then repeatedly calls the helper on the main thread for 40 seconds while a background thread forces gen-0 GCs. The main thread pumps its run loop, as it is idle when MAUI awaits the helper. `REPRO-START` and `REPRO-DONE` markers must be present, so a leg that did not run fails.
 
+All legs get the same exposure: 8 attempts x 40 seconds, and the bug leg does not stop at its first crash.
+
 | Leg | Runtime | Helper | Passes when |
 | --- | --- | --- | --- |
-| `bug` | CoreCLR | as shipped | at least one attempt crashes with `SIGSEGV` and `CGColor` in the stack |
-| `control-mono` | Mono (`UseMonoRuntime=true`) | as shipped | 3 of 3 attempts print `REPRO-DONE` |
-| `keepalive` | CoreCLR | `GC.KeepAlive(color1/color2)` after `GetRGBA` | 3 of 3 clean; shows the missing KeepAlive is the cause |
-| `fix` | CoreCLR | render once, `GetRGBA` once, byte scan | 3 of 3 clean |
+| `bug` | CoreCLR | as shipped | at least 1 attempt crashes with the signature |
+| `control-mono` | Mono (`UseMonoRuntime=true`) | as shipped | 0 crashes, 8 of 8 print `REPRO-DONE` |
+| `keepalive` | CoreCLR | `GC.KeepAlive(color1/color2)` after `GetRGBA` | 0 crashes, 8 of 8 clean; shows the missing KeepAlive is the cause |
+| `fix` | CoreCLR | render once, `GetRGBA` once, byte scan | 0 crashes, 8 of 8 clean |
 
-The workflow is green only when `bug` shows the crash and the other three are clean. Each leg's job summary lists expected vs observed per attempt; logs and any `.ips` crash reports are uploaded as artifacts. Each `REPRO-CALL` line also prints the call time: the shipped helper re-renders the whole image per pixel (about 20,000 renders per call), the fix does not.
+The crash signature is read from the CoreCLR fatal-error block in the console: `Got a SIGSEGV`, then `at UIKit.UIColor.get_CGColor()` and `AssertDoesNotContainColor` in the stack that follows. The summary also records whether `CoreGraphics.CGColor.Retain()` is the top frame. `.ips` crash reports are artifacts only.
+
+The workflow is green only when `bug` crashes and the other three legs are clean. Each job summary lists per attempt the REPRO-CALL count (the exposure), the result and seconds to each crash, plus the first call's time: the shipped helper re-renders the whole image per pixel (about 20,000 renders per call), the fix does not.
 
 ## Root cause and fix
 

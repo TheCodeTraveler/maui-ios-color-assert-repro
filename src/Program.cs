@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using Foundation;
 using Microsoft.Maui.DeviceTests;
 using UIKit;
@@ -10,25 +11,26 @@ public static class Program
 	const int ImageWidth = 200;
 	const int ImageHeight = 100;
 
-	// Runs before UIApplication.Main, so no scene setup is needed; this is still the main thread.
+	// UIColor and CoreGraphics need no UIApplication, and Main runs on the main thread.
 	static void Main()
 	{
 		var mode = Environment.GetEnvironmentVariable("REPRO_MODE") ?? "shipped";
-		var seconds = int.Parse(Environment.GetEnvironmentVariable("REPRO_SECONDS") ?? "40");
+		var seconds = int.Parse(Environment.GetEnvironmentVariable("REPRO_SECONDS") ?? "40", CultureInfo.InvariantCulture);
 		var runtime = Type.GetType("Mono.RuntimeStructs") is null && Type.GetType("Mono.Runtime") is null ? "coreclr" : "mono";
 
-		ColorComparison.KeepColorsAliveAfterReading = mode == "keepalive";
-		Func<UIImage, UIColor, Task<UIImage>> assertDoesNotContainColor = mode == "fixed"
-			? AssertionExtensions.AssertDoesNotContainColorFixed
-			: AssertionExtensions.AssertDoesNotContainColor;
+		Func<UIImage, UIColor, Task<UIImage>> assertDoesNotContainColor = mode switch
+		{
+			"fixed" => AssertionExtensions.AssertDoesNotContainColorFixed,
+			"keepalive" => AssertionExtensions.AssertDoesNotContainColorKeepingColorsAlive,
+			_ => AssertionExtensions.AssertDoesNotContainColor,
+		};
 
 		Console.WriteLine($"REPRO-START mode={mode} runtime={runtime} seconds={seconds} framework={System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}");
 
 		// Widens the race window: the helper's churn already triggers GCs, this makes them land more often.
-		var stopCollecting = false;
 		new Thread(() =>
 		{
-			while (!stopCollecting)
+			while (true)
 			{
 				GC.Collect(0, GCCollectionMode.Forced, true);
 				Thread.Sleep(1);
@@ -53,7 +55,6 @@ public static class Program
 			Console.WriteLine($"REPRO-CALL n={iterations} ms={call.ElapsedMilliseconds}");
 		}
 
-		stopCollecting = true;
 		Console.WriteLine($"REPRO-DONE iterations={iterations} avgMs={total.ElapsedMilliseconds / Math.Max(iterations, 1)}");
 		Console.Out.Flush();
 		Environment.Exit(0);
