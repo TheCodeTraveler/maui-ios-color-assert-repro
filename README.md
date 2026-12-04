@@ -2,7 +2,7 @@
 
 dotnet/maui's iOS device-test helper `AssertDoesNotContainColor` creates a `UIColor` for every pixel on a thread-pool thread. On .NET 11 CoreCLR that intermittently crashes with `SIGSEGV` in `CGColor.Retain`. The Mono control did not crash, plausibly because Mono's conservative stack scanning keeps the temporary alive. This is MAUI test infrastructure (`src/TestUtils/src/DeviceTests`), not shipped product code.
 
-Upstream issue: (to be filed)
+Upstream issue: [dotnet/maui#41313](https://github.com/dotnet/maui/issues/41313)
 CI: [run 47411786732](https://github.com/TheCodeTraveler/maui-ios-color-assert-repro/actions/runs/47411786732) (commit a5bdf19b)
 
 ## Repro
